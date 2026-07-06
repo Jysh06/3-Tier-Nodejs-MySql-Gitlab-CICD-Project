@@ -1,0 +1,166 @@
+stages:          # List of stages for jobs, and their order
+  - install_tools 
+  - gitleaks_scan
+  - trivy _fs_scan
+  - test
+  - sonarqube_analysis
+  - docker_build_scan_and_push_image
+  - update_manifests
+  - deploy_to_eks
+
+instal-tools-job:      
+  stage: install_tools
+  script:
+    - sudo apt-get update -y
+    - sudo apt-get install wget apt-transport-https gnupg lsb-release -y
+    - wget -qO - https://aquasecurity.github.io/trivy-repo/deb/public.key | sudo apt-key add -
+    - echo deb https://aquasecurity.github.io/trivy-repo/deb $(lsb_release -sc) main | sudo tee /etc/apt/sources.list.d/trivy.list
+    - sudo apt-get update -y
+    - sudo apt-get install trivy -y
+    - sudo apt install gitleaks -y
+  tags:
+    - self-hosted
+
+
+gitleaks-scan-job:       
+  stage: gitleaks_scan
+  script:
+    - gitleaks detect --source . -r gitleaks-report.txt --redact
+  needs:
+    - job: instal-tools-job
+  tags:
+    - self-hosted
+
+
+trivy-fs-scan-job:       
+  stage: trivy _fs_scan
+  script:
+    - trivy fs --format table -o trivy-fs-report.html .
+  needs:
+    - job: gitleaks-scan-job
+  tags:
+    - self-hosted
+
+unit-test-job:       
+  stage: test
+  script:
+    - echo "testcases executed"
+  needs:
+    - job: trivy-fs-scan-job
+  tags:
+    - self-hosted
+
+build-sonar-job:   # This job also runs in the test stage.
+  stage: sonarqube_analysis    
+  image: 
+    name: sonarsource/sonar-scanner-cli:11
+  needs:
+    - job: unit-test-job
+  cache:
+    policy: pull-push
+    key: "sonar-cache-$CI_COMMIT_REF_SLUG"
+    paths:
+      - "${SONAR_USER_HOME}/cache"
+      - sonar-scanner/
+  script: 
+  - sonar-scanner -Dsonar.host.url="${SONAR_HOST_URL}" -Dsonar.login="${SONAR_TOKEN}"
+  allow_failure: true
+  rules:
+    - if: $CI_PIPELINE_SOURCE == 'merge_request_event'
+    - if: $CI_COMMIT_BRANCH == 'main'
+
+
+
+build_image-job:
+  stage: docker_build_scan_and_push_image
+  image: docker:27
+  services:
+    - docker:27-dind
+
+  variables:
+    DOCKER_TLS_CERTDIR: ""
+    DOCKER_HOST: tcp://docker:2375
+
+  script:
+    # 1) Login to Docker Hub
+    - echo "$DOCKER_PASSWORD" | docker login -u "$DOCKER_USERNAME" --password-stdin
+
+    # 2) Common tag (branch + date)
+    - IMAGE_TAG="${CI_COMMIT_REF_SLUG}-$(date +'%Y-%m-%d')"
+
+    # 3) Image names
+    - API_IMAGE_NAME="$DOCKER_USERNAME/backend"
+    - CLIENT_IMAGE_NAME="$DOCKER_USERNAME/frontend"
+
+    # 4) Build images
+    - docker build -t "$API_IMAGE_NAME:$IMAGE_TAG" ./api
+    - docker build -t "$CLIENT_IMAGE_NAME:$IMAGE_TAG" ./client
+
+    # 5) Install Trivy (correct URL)
+    - apk add --no-cache curl
+    - curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
+
+    # 6) Scan images – fail on HIGH/CRITICAL
+    - trivy image --exit-code 1 --severity HIGH,CRITICAL "$API_IMAGE_NAME:$IMAGE_TAG"
+    - trivy image --exit-code 1 --severity HIGH,CRITICAL "$CLIENT_IMAGE_NAME:$IMAGE_TAG"
+
+    # 7) If scans passed, tag as latest
+    - docker tag "$API_IMAGE_NAME:$IMAGE_TAG" "$API_IMAGE_NAME:latest"
+    - docker tag "$CLIENT_IMAGE_NAME:$IMAGE_TAG" "$CLIENT_IMAGE_NAME:latest"
+
+    # 8) Push images
+    - docker push "$API_IMAGE_NAME:$IMAGE_TAG"
+    - docker push "$API_IMAGE_NAME:latest"
+    - docker push "$CLIENT_IMAGE_NAME:$IMAGE_TAG"
+    - docker push "$CLIENT_IMAGE_NAME:latest"
+
+
+update_k8s_manifests:
+  stage: update_manifests
+  image: ruby:3.1
+  needs:
+    - job: build_image-job
+  script:
+    # Build IMAGE_TAG
+    - IMAGE_TAG="${CI_COMMIT_REF_SLUG}-$(date +'%Y-%m-%d')"
+
+    # Update backend image tag
+    - |
+      sed -i "s|image: adijaiswal/backend:.*|image: adijaiswal/backend:${IMAGE_TAG}|" k8s-prod/backend.yaml
+
+    # Update frontend image tag
+    - |
+      sed -i "s|image: adijaiswal/frontend:.*|image: adijaiswal/frontend:${IMAGE_TAG}|" k8s-prod/frontend.yaml
+
+    # Configure git identity
+    - git config user.email 'hero@example.com'
+    - git config user.name 'gitlab-ci'
+
+    # Use PAT to authenticate to GitLab over HTTPS
+    - git remote set-url origin "https://oauth2:${GITLAB_PUSH_TOKEN}@gitlab.com/jaiswaladi246/multi-tier-nodejs-project.git"
+
+    # Commit + push (without triggering another pipeline)
+    - git add k8s-prod/backend.yaml k8s-prod/frontend.yaml
+    - git commit -m "Update image tags to ${IMAGE_TAG} [skip ci]" || echo "No changes to commit"
+    - git push origin HEAD:main
+
+
+deploy-prod:
+  stage: deploy_to_eks
+  image:
+    name: bitnami/kubectl:latest
+    entrypoint: [""]        # 👈 IMPORTANT: disable kubectl as entrypoint
+  script:
+    # 1) Recreate kubeconfig from GitLab variable (if you're using it)
+    - echo "$KUBECONFIG_DATA" | base64 -d > kubeconfig
+    - export KUBECONFIG=$PWD/kubeconfig
+
+    # 2) Sanity checks
+    - kubectl config current-context || echo "No context set"
+    - kubectl get ns
+    - kubectl get pods -n prod || echo "no pods in prod yet"
+
+    # 3) Apply your manifests
+    - kubectl apply -f k8s-prod/ -n prod
+  only:
+    - main
