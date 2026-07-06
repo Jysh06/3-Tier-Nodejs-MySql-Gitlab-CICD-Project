@@ -18,7 +18,7 @@ spec:
     spec:
       containers:
         - name: backend
-          image: adijaiswal/backend:main-2025-11-15
+          image: jysh06/backend:main-2026-07-06
           ports:
             - containerPort: 5000
           env:
